@@ -13,15 +13,17 @@ try {
 
 let win = null;
 let live = null;
+let generation = 0;
 
 function sendEvent(payload) {
   if (win && !win.isDestroyed()) win.webContents.send("live:event", payload);
 }
 
 async function stopLive() {
+  generation += 1;
   const s = live;
-  if (!s) return;
   live = null;
+  if (!s) return;
   try {
     s.close();
   } catch {}
@@ -33,19 +35,36 @@ ipcMain.handle("live:start", async (_event, { languageCodes } = {}) => {
   if (!apiKey) {
     throw new Error("GEMINI_API_KEY is not set. Add it to .env.local and restart the app.");
   }
+  const gen = generation;
+  let closed = false;
   let handle = null;
   handle = await connectTranscriber({
     apiKey,
     model: TRANSCRIBE_MODEL,
     languageCodes: Array.isArray(languageCodes) && languageCodes.length ? languageCodes : ["en-US"],
-    onTranscript: ({ text, final }) => sendEvent({ type: "transcript", text, final }),
-    onError: (message) => sendEvent({ type: "error", message }),
+    onTranscript: ({ text, final }) => {
+      if (closed || gen !== generation) return;
+      sendEvent({ type: "transcript", text, final });
+    },
+    onError: (message) => {
+      if (closed || gen !== generation) return;
+      sendEvent({ type: "error", message });
+    },
     onClose: () => {
-      if (live !== handle) return;
+      if (closed) return;
+      closed = true;
+      if (gen !== generation || handle === null || live !== handle) return;
       live = null;
       sendEvent({ type: "close" });
     },
   });
+  if (gen !== generation || closed) {
+    try {
+      handle.close();
+    } catch {}
+    if (gen !== generation) throw new Error("Live start was superseded before it connected");
+    throw new Error("Live session closed before it connected");
+  }
   live = handle;
   return { ok: true };
 });
