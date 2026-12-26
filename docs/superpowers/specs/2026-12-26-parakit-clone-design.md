@@ -108,6 +108,6 @@ One dark page, two columns on desktop (stacked on mobile):
 
 ## Verification checklist
 
-- [ ] `npm run build` passes
-- [ ] `npm test` passes
+- [x] `npm run build` passes
+- [x] `npm test` passes
 - [ ] Manual browser check of mic → transcript → answer flow

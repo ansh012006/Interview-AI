@@ -1,36 +1,32 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Parakit Copilot
 
-## Getting Started
+Minimal Parakit-style live interview/call copilot for the browser. Captures your mic with Chrome's Web Speech API, transcribes live, detects questions, and streams Gemini-generated suggested answers in first person.
 
-First, run the development server:
+## Run
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+1. `npm install`
+2. Copy `.env.example` to `.env.local` and set `GEMINI_API_KEY` (free key from https://aistudio.google.com/apikey).
+3. `npm run dev`
+4. Open http://localhost:3000 in Chrome or Edge, click **Start listening**, allow the microphone, and speak a question.
+5. Optionally paste the job description / resume notes into **Your context** so answers are personalized.
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Press **Answer** (or Ctrl+Enter) to ask for a suggestion manually; **Auto-answer** generates it ~1.5s after a question is detected.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Configuration
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | — | Required. Server-side only. |
+| `GEMINI_MODEL` | `gemini-helium` | Latest GA free-tier model. Alternatives: `gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-4-hydrogen`. |
+| `GEMINI_THINKING_LEVEL` | `minimal` | Fastest first token on `gemini-helium`. `gemini-3.8-flash` supports `low`/`medium`/`high`. |
 
-## Learn More
+## Limits
 
-To learn more about Next.js, take a look at the following resources:
+- Chrome/Edge only (Web Speech API). HTTPS or localhost required for mic access.
+- Captures microphone audio only — it does not hear the other side of a meeting; use speakerphone or a near mic.
+- Gemini free tier uses prompts to improve Google products — avoid confidential content.
+- No accounts, billing, or history persistence; context notes live in browser `localStorage`.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Test
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+`npm test` (question detection heuristic) and `npm run build`.
