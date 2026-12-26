@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --test lib/detect-question.test.ts",
+    "test": "node --test lib/detect-question.test.ts lib/pcm-worklet.test.mjs",
     "check:live": "node scripts/check-live-transcribe.mjs",
     "desktop": "node scripts/desktop.mjs"
   },

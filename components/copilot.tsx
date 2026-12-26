@@ -1,12 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { detectQuestion } from "@/lib/detect-question";
 
 type QA = { q: string; a: string };
 
 const LANGS = ["en-US", "en-IN", "en-GB", "es-ES", "fr-FR", "de-DE"];
 const AUTO_DELAY_MS = 600;
+const subscribeNoop = () => () => {};
 
 export default function Copilot() {
   const [supported, setSupported] = useState(true);
@@ -34,6 +35,20 @@ export default function Copilot() {
   const lastAutoRef = useRef("");
   const transcriptBoxRef = useRef<HTMLDivElement | null>(null);
   const answerBoxRef = useRef<HTMLDivElement | null>(null);
+
+  const isDesktop = useSyncExternalStore(
+    subscribeNoop,
+    () => !!window.parakitDesktop,
+    () => false,
+  );
+  const [sysAudio, setSysAudio] = useState(true);
+  const [mic, setMic] = useState(false);
+  const listeningRef = useRef(false);
+  const desktopAudioRef = useRef<{
+    ctx: AudioContext;
+    node: AudioWorkletNode;
+    streams: MediaStream[];
+  } | null>(null);
 
   useEffect(() => {
     autoAnswerRef.current = autoAnswer;
@@ -107,11 +122,44 @@ export default function Copilot() {
     if (q) void ask(q);
   }, [ask]);
 
-  const start = useCallback(() => {
+  const scheduleAuto = useCallback(
+    (finalText: string) => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        if (!autoAnswerRef.current || generatingRef.current) return;
+        const recent = chunksRef.current.slice(-3).join(" ");
+        const q = detectQuestion(finalText)
+          ? finalText
+          : detectQuestion(recent)
+            ? recent
+            : "";
+        if (!q || q.trim() === lastAutoRef.current) return;
+        void ask(q);
+      }, AUTO_DELAY_MS);
+    },
+    [ask],
+  );
+
+  const pushFinal = useCallback(
+    (raw: string) => {
+      const t = raw.trim();
+      if (!t) return;
+      chunksRef.current = [...chunksRef.current, t];
+      setChunks(chunksRef.current);
+      setInterim("");
+      scheduleAuto(t);
+    },
+    [scheduleAuto],
+  );
+
+  const startWebSpeech = useCallback(() => {
     const Ctor = window.SpeechRecognition ?? window.webkitSpeechRecognition;
     if (!Ctor) {
       setSupported(false);
-      setError("SpeechRecognition is not supported in this browser. Use Chrome or Edge.");
+      setError(
+        "SpeechRecognition is not supported in this browser. Use Chrome or Edge, or run the desktop app.",
+      );
       return;
     }
     setError("");
@@ -136,25 +184,11 @@ export default function Copilot() {
       if (finals.length) {
         chunksRef.current = [...chunksRef.current, ...finals];
         setChunks(chunksRef.current);
-        if (timerRef.current) clearTimeout(timerRef.current);
-        timerRef.current = setTimeout(() => {
-          timerRef.current = null;
-          if (!autoAnswerRef.current || generatingRef.current) return;
-          const finalText = finals.join(" ");
-          const recent = chunksRef.current.slice(-3).join(" ");
-          const q = detectQuestion(finalText)
-            ? finalText
-            : detectQuestion(recent)
-              ? recent
-              : "";
-          if (!q || q.trim() === lastAutoRef.current) return;
-          void ask(q);
-        }, AUTO_DELAY_MS);
+        scheduleAuto(finals.join(" "));
       }
     };
     rec.onerror = (e) => {
-      if (e.error === "aborted") return;
-      if (e.error === "no-speech") return;
+      if (e.error === "aborted" || e.error === "no-speech") return;
       setError(
         e.error === "not-allowed"
           ? "Microphone permission denied."
@@ -162,6 +196,7 @@ export default function Copilot() {
       );
       if (e.error === "not-allowed" || e.error === "service-not-allowed") {
         wantListenRef.current = false;
+        listeningRef.current = false;
         setListening(false);
       }
     };
@@ -174,6 +209,7 @@ export default function Copilot() {
           wantListenRef.current = false;
         }
       }
+      listeningRef.current = false;
       setListening(false);
       setInterim("");
     };
@@ -181,12 +217,102 @@ export default function Copilot() {
     wantListenRef.current = true;
     try {
       rec.start();
+      listeningRef.current = true;
       setListening(true);
     } catch (err) {
       wantListenRef.current = false;
       setError((err as Error).message || "Could not start microphone");
     }
-  }, [lang, ask]);
+  }, [lang, scheduleAuto]);
+
+  const stopDesktop = useCallback(async () => {
+    const audio = desktopAudioRef.current;
+    desktopAudioRef.current = null;
+    if (audio) {
+      audio.node.port.onmessage = null;
+      try {
+        audio.node.disconnect();
+      } catch {}
+      for (const s of audio.streams) s.getTracks().forEach((t) => t.stop());
+      await audio.ctx.close().catch(() => {});
+    }
+    try {
+      await window.parakitDesktop?.stopLive();
+    } catch {}
+    listeningRef.current = false;
+    setListening(false);
+    setInterim("");
+  }, []);
+
+  const startDesktop = useCallback(async () => {
+    const bridge = window.parakitDesktop;
+    if (!bridge) return;
+    if (!sysAudio && !mic) {
+      setError("Select at least one audio source (system audio or microphone).");
+      return;
+    }
+    setError("");
+    listeningRef.current = true;
+    setListening(true);
+    try {
+      await bridge.startLive(lang);
+      if (!listeningRef.current) {
+        await stopDesktop();
+        return;
+      }
+      const ctx = new AudioContext({ sampleRate: 16000 });
+      await ctx.resume();
+      await ctx.audioWorklet.addModule("/pcm-worklet.js");
+      const streams: MediaStream[] = [];
+      let sysStream: MediaStream | null = null;
+      let micStream: MediaStream | null = null;
+      try {
+        if (sysAudio) {
+          try {
+            sysStream = await navigator.mediaDevices.getDisplayMedia({
+              video: true,
+              audio: true,
+            });
+          } catch (err) {
+            throw new Error(
+              `Could not capture system audio: ${(err as Error).message}. Make sure a playback device is enabled.`,
+            );
+          }
+          sysStream.getVideoTracks().forEach((t) => t.stop());
+          if (!sysStream.getAudioTracks().length) {
+            throw new Error("System audio capture returned no audio track.");
+          }
+          streams.push(sysStream);
+        }
+        if (mic) {
+          micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          streams.push(micStream);
+        }
+        const node = new AudioWorkletNode(ctx, "pcm-worklet", {
+          numberOfInputs: 2,
+          numberOfOutputs: 0,
+          channelCount: 1,
+          channelCountMode: "explicit",
+        });
+        node.port.onmessage = (e: MessageEvent<ArrayBuffer>) => bridge.sendAudio(e.data);
+        if (sysStream) ctx.createMediaStreamSource(sysStream).connect(node, 0, 0);
+        if (micStream) ctx.createMediaStreamSource(micStream).connect(node, 0, 1);
+        desktopAudioRef.current = { ctx, node, streams };
+      } catch (err) {
+        streams.forEach((s) => s.getTracks().forEach((t) => t.stop()));
+        await ctx.close().catch(() => {});
+        throw err;
+      }
+    } catch (err) {
+      setError((err as Error).message || "Could not start desktop audio capture");
+      await stopDesktop();
+    }
+  }, [lang, mic, sysAudio, stopDesktop]);
+
+  const start = useCallback(() => {
+    if (window.parakitDesktop) void startDesktop();
+    else startWebSpeech();
+  }, [startDesktop, startWebSpeech]);
 
   const stop = useCallback(() => {
     wantListenRef.current = false;
@@ -194,9 +320,34 @@ export default function Copilot() {
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    setInterim("");
+    if (window.parakitDesktop) {
+      void stopDesktop();
+      return;
+    }
     recRef.current?.stop();
+    listeningRef.current = false;
     setListening(false);
-  }, []);
+  }, [stopDesktop]);
+
+  useEffect(() => {
+    const bridge = window.parakitDesktop;
+    if (!bridge) return;
+    return bridge.onEvent((ev) => {
+      if (ev.type === "transcript") {
+        if (ev.final) pushFinal(ev.text);
+        else setInterim(ev.text);
+      } else if (ev.type === "error") {
+        setError(ev.message);
+        void stopDesktop();
+      } else if (ev.type === "close") {
+        if (listeningRef.current) {
+          setError("Transcription connection closed. Press Start listening to reconnect.");
+        }
+        void stopDesktop();
+      }
+    });
+  }, [pushFinal, stopDesktop]);
 
   useEffect(
     () => () => {
@@ -204,8 +355,9 @@ export default function Copilot() {
       if (timerRef.current) clearTimeout(timerRef.current);
       abortRef.current?.abort();
       recRef.current?.abort();
+      void stopDesktop();
     },
-    [],
+    [stopDesktop],
   );
 
   useEffect(() => {
@@ -242,10 +394,35 @@ export default function Copilot() {
           <div>
             <h1 className="text-lg font-semibold tracking-tight">Parakit Copilot</h1>
             <p className="text-xs text-zinc-500">
-              Live interview &amp; call answer assistant · microphone only
+              Live interview &amp; call answer assistant ·{" "}
+              {isDesktop ? "system audio + mic" : "microphone only"}
             </p>
           </div>
           <div className="flex items-center gap-2">
+            {isDesktop && (
+              <div className="flex items-center gap-3 text-xs text-zinc-400">
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={sysAudio}
+                    onChange={(e) => setSysAudio(e.target.checked)}
+                    disabled={listening}
+                    className="accent-emerald-500"
+                  />
+                  System audio
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={mic}
+                    onChange={(e) => setMic(e.target.checked)}
+                    disabled={listening}
+                    className="accent-emerald-500"
+                  />
+                  Mic
+                </label>
+              </div>
+            )}
             <span
               className={`size-2 rounded-full ${
                 listening ? "animate-pulse bg-emerald-400" : "bg-zinc-600"
@@ -273,7 +450,7 @@ export default function Copilot() {
             ) : (
               <button
                 onClick={start}
-                disabled={!supported}
+                disabled={!isDesktop && !supported}
                 className="rounded-md bg-emerald-500 px-4 py-1.5 text-sm font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
               >
                 Start listening
@@ -282,9 +459,9 @@ export default function Copilot() {
           </div>
         </header>
 
-        {!supported && (
+        {!isDesktop && !supported && (
           <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-300">
-            Live transcription needs Chrome or Edge (Web Speech API).
+            Live transcription needs Chrome or Edge (Web Speech API), or use the desktop app.
           </div>
         )}
 
@@ -326,8 +503,8 @@ export default function Copilot() {
               ) : (
                 <p className="text-zinc-600">
                   {listening
-                    ? "Listening… start speaking."
-                    : "Press Start listening, then speak. Questions are detected automatically, or press Answer."}
+                    ? "Listening… speak or play the call audio."
+                    : "Press Start listening, then speak or play the call audio. Questions are detected automatically, or press Answer."}
                 </p>
               )}
             </div>
