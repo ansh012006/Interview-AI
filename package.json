@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "test": "node --test lib/detect-question.test.ts",
-    "check:live": "node scripts/check-live-transcribe.mjs"
+    "check:live": "node scripts/check-live-transcribe.mjs",
+    "desktop": "node scripts/desktop.mjs"
   },
   "dependencies": {
     "@google/genai": "^3.12.0",
@@ -21,6 +22,7 @@
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "electron": "^45.8.2",
     "eslint": "^10",
     "eslint-config-next": "16.5.3",
     "tailwindcss": "4.3.3",
