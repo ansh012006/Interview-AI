@@ -6,7 +6,7 @@ import { detectQuestion } from "@/lib/detect-question";
 type QA = { q: string; a: string };
 
 const LANGS = ["en-US", "en-IN", "en-GB", "es-ES", "fr-FR", "de-DE"];
-const AUTO_DELAY_MS = 1500;
+const AUTO_DELAY_MS = 600;
 
 export default function Copilot() {
   const [supported, setSupported] = useState(true);
@@ -31,6 +31,7 @@ export default function Copilot() {
   const generatingRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const lastAutoRef = useRef("");
   const transcriptBoxRef = useRef<HTMLDivElement | null>(null);
   const answerBoxRef = useRef<HTMLDivElement | null>(null);
 
@@ -51,6 +52,7 @@ export default function Copilot() {
   const ask = useCallback(async (question: string) => {
     const q = question.trim();
     if (!q) return;
+    lastAutoRef.current = q;
     generatingRef.current = true;
     setGenerating(true);
     setError("");
@@ -140,13 +142,19 @@ export default function Copilot() {
           if (!autoAnswerRef.current || generatingRef.current) return;
           const finalText = finals.join(" ");
           const recent = chunksRef.current.slice(-3).join(" ");
-          if (detectQuestion(finalText)) void ask(finalText);
-          else if (detectQuestion(recent)) void ask(recent);
+          const q = detectQuestion(finalText)
+            ? finalText
+            : detectQuestion(recent)
+              ? recent
+              : "";
+          if (!q || q.trim() === lastAutoRef.current) return;
+          void ask(q);
         }, AUTO_DELAY_MS);
       }
     };
     rec.onerror = (e) => {
       if (e.error === "aborted") return;
+      if (e.error === "no-speech") return;
       setError(
         e.error === "not-allowed"
           ? "Microphone permission denied."

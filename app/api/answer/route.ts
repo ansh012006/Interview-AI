@@ -32,7 +32,7 @@ export async function POST(req: Request) {
     );
   }
 
-  const model = process.env.GEMINI_MODEL || "gemini-helium";
+  const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
   const thinkingLevel = process.env.GEMINI_THINKING_LEVEL || "minimal";
   const context = body.context?.trim();
   const history = (body.history ?? []).slice(-3);
