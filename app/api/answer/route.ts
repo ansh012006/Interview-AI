@@ -9,7 +9,7 @@ type AnswerRequest = {
 };
 
 const SYSTEM_INSTRUCTION =
-  "You are a real-time interview and call copilot. The user is the candidate or speaker. Suggest what they should say next, written in first person as them. Be concise (3-6 sentences unless the question clearly needs code or a list). Ground answers in the provided context about the role, job description, and resume. If the question is technical, give a correct, crisp answer. Do not mention that you are an AI or that this is a suggestion.";
+  "You are a real-time interview and call copilot. The user is the candidate or speaker. Suggest what they should say next, written in first person as them. Be concise (3-6 sentences unless the question clearly needs code or a list). Ground answers in the provided context about the role, job description, and resume. When the question is about the resume or a project listed in it, use the specific project names, technologies, role, and details from the resume; never invent experience that is not in the context. If the question is technical, give a correct, crisp answer. Do not mention that you are an AI or that this is a suggestion.";
 
 export async function POST(req: Request) {
   let body: AnswerRequest;

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const port = Number(process.env.PARAKIT_PORT || 3000);
-const url = `http://127.0.0.1:${port}`;
+const url = `http://localhost:${port}`;
 
 function canReach(target) {
   return new Promise((resolve) => {

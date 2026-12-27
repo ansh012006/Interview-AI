@@ -1,17 +1,36 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { detectQuestion } from "@/lib/detect-question";
+import { extractQuestion } from "@/lib/detect-question";
 
 type QA = { q: string; a: string };
 
 const LANGS = ["en-US", "en-IN", "en-GB", "es-ES", "fr-FR", "de-DE"];
-const AUTO_DELAY_MS = 600;
+const AUTO_DELAY_MS = 250;
+const INTERIM_DELAY_MS = 500;
 const subscribeNoop = () => () => {};
+
+function questionWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function isDuplicateQuestion(a: string, b: string): boolean {
+  const wa = questionWords(a);
+  const wb = questionWords(b);
+  if (!wa.length || !wb.length) return false;
+  const [short, long] = wa.length <= wb.length ? [wa, wb] : [wb, wa];
+  if (short.length < 3) return short.join(" ") === long.join(" ");
+  return short.every((word, i) => long[i] === word);
+}
 
 export default function Copilot() {
   const [supported, setSupported] = useState(true);
   const [listening, setListening] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [interim, setInterim] = useState("");
   const [chunks, setChunks] = useState<string[]>([]);
   const [autoAnswer, setAutoAnswer] = useState(true);
@@ -21,6 +40,8 @@ export default function Copilot() {
   const [error, setError] = useState("");
   const [lang, setLang] = useState("en-US");
   const [copied, setCopied] = useState(false);
+  const [resumeBusy, setResumeBusy] = useState(false);
+  const [resumeNote, setResumeNote] = useState("");
 
   const recRef = useRef<SpeechRecognitionLike | null>(null);
   const wantListenRef = useRef(false);
@@ -33,17 +54,37 @@ export default function Copilot() {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const lastAutoRef = useRef("");
+  const pendingQRef = useRef("");
+  const interimRef = useRef("");
   const transcriptBoxRef = useRef<HTMLDivElement | null>(null);
   const answerBoxRef = useRef<HTMLDivElement | null>(null);
+  const contextElRef = useRef<HTMLTextAreaElement | null>(null);
 
   const isDesktop = useSyncExternalStore(
     subscribeNoop,
     () => !!window.parakitDesktop,
     () => false,
   );
-  const [sysAudio, setSysAudio] = useState(true);
-  const [mic, setMic] = useState(false);
+  const platform = useSyncExternalStore(
+    subscribeNoop,
+    () => window.parakitDesktop?.platform ?? "",
+    () => "",
+  );
+  const canSystemAudio = platform === "win32";
+  const [sysAudio, setSysAudio] = useState(
+    () =>
+      typeof window === "undefined" ||
+      !window.parakitDesktop ||
+      window.parakitDesktop.platform === "win32",
+  );
+  const [mic, setMic] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      !!window.parakitDesktop &&
+      window.parakitDesktop.platform !== "win32",
+  );
   const listeningRef = useRef(false);
+  const runIdRef = useRef(0);
   const desktopAudioRef = useRef<{
     ctx: AudioContext;
     node: AudioWorkletNode;
@@ -123,20 +164,36 @@ export default function Copilot() {
   }, [ask]);
 
   const scheduleAuto = useCallback(
-    (finalText: string) => {
+    (isFinal = false) => {
+      if (!autoAnswerRef.current) return;
+      const text = [chunksRef.current.join(" "), interimRef.current]
+        .filter(Boolean)
+        .join(" ")
+        .slice(-1500);
+      const q = extractQuestion(text);
+      if (!q || isDuplicateQuestion(q, lastAutoRef.current)) return;
+      if (pendingQRef.current === q) return;
+      pendingQRef.current = q;
       if (timerRef.current) clearTimeout(timerRef.current);
+      const delay = isFinal
+        ? AUTO_DELAY_MS
+        : q.endsWith("?")
+          ? INTERIM_DELAY_MS
+          : INTERIM_DELAY_MS + 250;
       timerRef.current = setTimeout(() => {
         timerRef.current = null;
-        if (!autoAnswerRef.current || generatingRef.current) return;
-        const recent = chunksRef.current.slice(-3).join(" ");
-        const q = detectQuestion(finalText)
-          ? finalText
-          : detectQuestion(recent)
-            ? recent
-            : "";
-        if (!q || q.trim() === lastAutoRef.current) return;
-        void ask(q);
-      }, AUTO_DELAY_MS);
+        pendingQRef.current = "";
+        if (!autoAnswerRef.current) return;
+        const latest =
+          extractQuestion(
+            [chunksRef.current.join(" "), interimRef.current]
+              .filter(Boolean)
+              .join(" ")
+              .slice(-1500),
+          ) || q;
+        if (isDuplicateQuestion(latest, lastAutoRef.current)) return;
+        void ask(latest);
+      }, delay);
     },
     [ask],
   );
@@ -147,8 +204,9 @@ export default function Copilot() {
       if (!t) return;
       chunksRef.current = [...chunksRef.current, t];
       setChunks(chunksRef.current);
+      interimRef.current = "";
       setInterim("");
-      scheduleAuto(t);
+      scheduleAuto(true);
     },
     [scheduleAuto],
   );
@@ -180,11 +238,14 @@ export default function Copilot() {
           interimText += text;
         }
       }
+      interimRef.current = interimText;
       setInterim(interimText);
       if (finals.length) {
         chunksRef.current = [...chunksRef.current, ...finals];
         setChunks(chunksRef.current);
-        scheduleAuto(finals.join(" "));
+        scheduleAuto(true);
+      } else {
+        scheduleAuto(false);
       }
     };
     rec.onerror = (e) => {
@@ -211,6 +272,7 @@ export default function Copilot() {
       }
       listeningRef.current = false;
       setListening(false);
+      interimRef.current = "";
       setInterim("");
     };
     recRef.current = rec;
@@ -226,88 +288,158 @@ export default function Copilot() {
   }, [lang, scheduleAuto]);
 
   const stopDesktop = useCallback(async () => {
+    runIdRef.current += 1;
     const audio = desktopAudioRef.current;
     desktopAudioRef.current = null;
+    listeningRef.current = false;
+    setStarting(false);
+    setListening(false);
+    interimRef.current = "";
+    pendingQRef.current = "";
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    setInterim("");
+    let closePromise: Promise<void> | null = null;
     if (audio) {
       audio.node.port.onmessage = null;
       try {
         audio.node.disconnect();
       } catch {}
       for (const s of audio.streams) s.getTracks().forEach((t) => t.stop());
-      await audio.ctx.close().catch(() => {});
+      closePromise = audio.ctx.close().catch(() => {});
     }
     try {
       await window.parakitDesktop?.stopLive();
     } catch {}
-    listeningRef.current = false;
-    setListening(false);
-    setInterim("");
+    if (closePromise) await closePromise;
   }, []);
 
   const startDesktop = useCallback(async () => {
     const bridge = window.parakitDesktop;
     if (!bridge) return;
+    if (sysAudio && !canSystemAudio) {
+      setError("System audio capture is Windows-only. Use the microphone instead.");
+      return;
+    }
     if (!sysAudio && !mic) {
       setError("Select at least one audio source (system audio or microphone).");
       return;
     }
-    setError("");
+    const runId = ++runIdRef.current;
     listeningRef.current = true;
-    setListening(true);
+    setError("");
+    setStarting(true);
+    setListening(false);
+    let ctx: AudioContext | null = null;
+    let node: AudioWorkletNode | null = null;
+    let streams: MediaStream[] = [];
+    const cancelled = () => runIdRef.current !== runId;
+    const cleanupLocal = async () => {
+      const n = node;
+      const c = ctx;
+      const s = streams;
+      node = null;
+      ctx = null;
+      streams = [];
+      if (n) {
+        n.port.onmessage = null;
+        try {
+          n.disconnect();
+        } catch {}
+      }
+      for (const stream of s) stream.getTracks().forEach((t) => t.stop());
+      if (c) await c.close().catch(() => {});
+    };
     try {
       await bridge.startLive(lang);
-      if (!listeningRef.current) {
-        await stopDesktop();
+      if (cancelled()) {
+        await cleanupLocal();
         return;
       }
-      const ctx = new AudioContext({ sampleRate: 16000 });
-      await ctx.resume();
-      await ctx.audioWorklet.addModule("/pcm-worklet.js");
-      const streams: MediaStream[] = [];
+      const audioCtx = new AudioContext({ sampleRate: 16000 });
+      ctx = audioCtx;
+      await audioCtx.resume();
+      if (cancelled()) {
+        await cleanupLocal();
+        return;
+      }
+      await audioCtx.audioWorklet.addModule("/pcm-worklet.js");
+      if (cancelled()) {
+        await cleanupLocal();
+        return;
+      }
       let sysStream: MediaStream | null = null;
       let micStream: MediaStream | null = null;
-      try {
-        if (sysAudio) {
-          try {
-            sysStream = await navigator.mediaDevices.getDisplayMedia({
-              video: true,
-              audio: true,
-            });
-          } catch (err) {
-            throw new Error(
-              `Could not capture system audio: ${(err as Error).message}. Make sure a playback device is enabled.`,
-            );
+      if (sysAudio) {
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: true,
+          });
+        } catch (err) {
+          if (cancelled()) {
+            await cleanupLocal();
+            return;
           }
-          sysStream.getVideoTracks().forEach((t) => t.stop());
-          if (!sysStream.getAudioTracks().length) {
-            throw new Error("System audio capture returned no audio track.");
-          }
-          streams.push(sysStream);
+          throw new Error(
+            `Could not capture system audio: ${(err as Error).message}. Make sure a playback device is enabled.`,
+          );
         }
-        if (mic) {
-          micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          streams.push(micStream);
+        sysStream = stream;
+        streams.push(stream);
+        if (cancelled()) {
+          await cleanupLocal();
+          return;
         }
-        const node = new AudioWorkletNode(ctx, "pcm-worklet", {
-          numberOfInputs: 2,
-          numberOfOutputs: 0,
-          channelCount: 1,
-          channelCountMode: "explicit",
-        });
-        node.port.onmessage = (e: MessageEvent<ArrayBuffer>) => bridge.sendAudio(e.data);
-        if (sysStream) ctx.createMediaStreamSource(sysStream).connect(node, 0, 0);
-        if (micStream) ctx.createMediaStreamSource(micStream).connect(node, 0, 1);
-        desktopAudioRef.current = { ctx, node, streams };
-      } catch (err) {
-        streams.forEach((s) => s.getTracks().forEach((t) => t.stop()));
-        await ctx.close().catch(() => {});
-        throw err;
+        stream.getVideoTracks().forEach((t) => t.stop());
+        if (!stream.getAudioTracks().length) {
+          throw new Error("System audio capture returned no audio track.");
+        }
       }
+      if (mic) {
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch (err) {
+          if (cancelled()) {
+            await cleanupLocal();
+            return;
+          }
+          throw err;
+        }
+        micStream = stream;
+        streams.push(stream);
+        if (cancelled()) {
+          await cleanupLocal();
+          return;
+        }
+      }
+      const workletNode = new AudioWorkletNode(audioCtx, "pcm-worklet", {
+        numberOfInputs: 2,
+        numberOfOutputs: 0,
+        channelCount: 1,
+        channelCountMode: "explicit",
+      });
+      node = workletNode;
+      workletNode.port.onmessage = (e: MessageEvent<ArrayBuffer>) => bridge.sendAudio(e.data);
+      if (sysStream) audioCtx.createMediaStreamSource(sysStream).connect(workletNode, 0, 0);
+      if (micStream) audioCtx.createMediaStreamSource(micStream).connect(workletNode, 0, 1);
+      desktopAudioRef.current = { ctx: audioCtx, node: workletNode, streams };
+      ctx = null;
+      node = null;
+      streams = [];
+      setStarting(false);
+      setListening(true);
     } catch (err) {
+      await cleanupLocal();
+      if (cancelled()) return;
       setError((err as Error).message || "Could not start desktop audio capture");
       await stopDesktop();
     }
-  }, [lang, mic, sysAudio, stopDesktop]);
+  }, [canSystemAudio, lang, mic, sysAudio, stopDesktop]);
 
   const start = useCallback(() => {
     if (window.parakitDesktop) void startDesktop();
@@ -320,6 +452,8 @@ export default function Copilot() {
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    interimRef.current = "";
+    pendingQRef.current = "";
     setInterim("");
     if (window.parakitDesktop) {
       void stopDesktop();
@@ -335,8 +469,13 @@ export default function Copilot() {
     if (!bridge) return;
     return bridge.onEvent((ev) => {
       if (ev.type === "transcript") {
-        if (ev.final) pushFinal(ev.text);
-        else setInterim(ev.text);
+        if (ev.final) {
+          pushFinal(ev.text);
+        } else {
+          interimRef.current = ev.text;
+          setInterim(ev.text);
+          scheduleAuto(false);
+        }
       } else if (ev.type === "error") {
         setError(ev.message);
         void stopDesktop();
@@ -347,7 +486,7 @@ export default function Copilot() {
         void stopDesktop();
       }
     });
-  }, [pushFinal, stopDesktop]);
+  }, [pushFinal, scheduleAuto, stopDesktop]);
 
   useEffect(
     () => () => {
@@ -382,6 +521,37 @@ export default function Copilot() {
     }
   };
 
+  const applyContext = (text: string) => {
+    contextRef.current = text;
+    localStorage.setItem("parakit:context", text);
+    if (contextElRef.current) contextElRef.current.value = text;
+  };
+
+  const uploadResume = async (file: File) => {
+    setResumeBusy(true);
+    setResumeNote("");
+    setError("");
+    try {
+      const body = new FormData();
+      body.append("file", file);
+      const res = await fetch("/api/resume", { method: "POST", body });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(data?.error ?? `Resume upload failed (${res.status})`);
+      const extracted = String(data?.text ?? "").trim();
+      if (!extracted) throw new Error("No readable text found in the resume.");
+      const prev = contextRef.current.trim();
+      const block = `Resume (${file.name}):\n${extracted}`;
+      applyContext(prev ? `${prev}\n\n${block}` : block);
+      setResumeNote(
+        `Added ${file.name} (${extracted.length.toLocaleString()} chars) to your context.`,
+      );
+    } catch (err) {
+      setError((err as Error).message || "Resume upload failed");
+    } finally {
+      setResumeBusy(false);
+    }
+  };
+
   const transcript = chunks.join(" ");
   const canAsk = chunks.length > 0;
   const earlier =
@@ -395,28 +565,39 @@ export default function Copilot() {
             <h1 className="text-lg font-semibold tracking-tight">Parakit Copilot</h1>
             <p className="text-xs text-zinc-500">
               Live interview &amp; call answer assistant ·{" "}
-              {isDesktop ? "system audio + mic" : "microphone only"}
+              {isDesktop
+                ? canSystemAudio
+                  ? "system audio + mic"
+                  : "microphone"
+                : "microphone only"}
             </p>
           </div>
           <div className="flex items-center gap-2">
             {isDesktop && (
               <div className="flex items-center gap-3 text-xs text-zinc-400">
-                <label className="flex items-center gap-1.5">
+                <label
+                  className="flex items-center gap-1.5"
+                  title={
+                    canSystemAudio
+                      ? undefined
+                      : "System audio capture is only available on Windows"
+                  }
+                >
                   <input
                     type="checkbox"
                     checked={sysAudio}
                     onChange={(e) => setSysAudio(e.target.checked)}
-                    disabled={listening}
+                    disabled={listening || starting || !canSystemAudio}
                     className="accent-emerald-500"
                   />
-                  System audio
+                  System audio{canSystemAudio ? "" : " (Windows only)"}
                 </label>
                 <label className="flex items-center gap-1.5">
                   <input
                     type="checkbox"
                     checked={mic}
                     onChange={(e) => setMic(e.target.checked)}
-                    disabled={listening}
+                    disabled={listening || starting}
                     className="accent-emerald-500"
                   />
                   Mic
@@ -425,13 +606,17 @@ export default function Copilot() {
             )}
             <span
               className={`size-2 rounded-full ${
-                listening ? "animate-pulse bg-emerald-400" : "bg-zinc-600"
+                listening
+                  ? "animate-pulse bg-emerald-400"
+                  : starting
+                    ? "bg-amber-400"
+                    : "bg-zinc-600"
               }`}
             />
             <select
               value={lang}
               onChange={(e) => setLang(e.target.value)}
-              disabled={listening}
+              disabled={listening || starting}
               className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-sm disabled:opacity-50"
             >
               {LANGS.map((l) => (
@@ -440,12 +625,12 @@ export default function Copilot() {
                 </option>
               ))}
             </select>
-            {listening ? (
+            {listening || starting ? (
               <button
                 onClick={stop}
                 className="rounded-md bg-red-500/90 px-4 py-1.5 text-sm font-medium text-white hover:bg-red-500"
               >
-                Stop
+                {starting ? "Cancel" : "Stop"}
               </button>
             ) : (
               <button
@@ -458,6 +643,21 @@ export default function Copilot() {
             )}
           </div>
         </header>
+
+        {!isDesktop && (
+          <div className="rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">
+            Overlay mode — floating over other apps and hidden from screen share — runs in the
+            desktop app: <code className="text-sky-100">npm run desktop</code>.
+          </div>
+        )}
+
+        {isDesktop && !canSystemAudio && (
+          <div className="rounded-md border border-zinc-700 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-400">
+            System audio capture in the desktop app is Windows-only. On macOS and Linux, use{" "}
+            <strong className="font-medium text-zinc-300">Mic</strong> — speaker audio, or call
+            audio routed into a virtual input device, is transcribed from the microphone.
+          </div>
+        )}
 
         {!isDesktop && !supported && (
           <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-300">
@@ -502,9 +702,11 @@ export default function Copilot() {
                 </p>
               ) : (
                 <p className="text-zinc-600">
-                  {listening
-                    ? "Listening… speak or play the call audio."
-                    : "Press Start listening, then speak or play the call audio. Questions are detected automatically, or press Answer."}
+                  {starting
+                    ? "Starting audio capture…"
+                    : listening
+                      ? "Listening… speak or play the call audio."
+                      : "Press Start listening, then speak or play the call audio. Questions are detected automatically, or press Answer."}
                 </p>
               )}
             </div>
@@ -518,7 +720,9 @@ export default function Copilot() {
                 className="rounded-md bg-sky-500 px-3 py-1.5 text-sm font-medium text-zinc-950 hover:bg-sky-400 disabled:opacity-40"
               >
                 {generating ? "Answering…" : "Answer"}
-                <span className="ml-1 text-[10px] text-zinc-800">Ctrl+Enter</span>
+                <span className="ml-1 text-[10px] text-zinc-800">
+                  {platform === "darwin" ? "⌘+Enter" : "Ctrl+Enter"}
+                </span>
               </button>
             </div>
           </section>
@@ -576,8 +780,28 @@ export default function Copilot() {
             Your context (role, job description, resume notes)
           </summary>
           <div className="px-4 pb-4">
+            <div className="mb-2 flex flex-wrap items-center gap-3">
+              <label className="cursor-pointer rounded-md border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800">
+                {resumeBusy ? "Reading resume…" : "Upload resume"}
+                <input
+                  type="file"
+                  accept=".pdf,.doc,.docx,.odt,.txt,.md"
+                  className="hidden"
+                  disabled={resumeBusy}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = "";
+                    if (file) void uploadResume(file);
+                  }}
+                />
+              </label>
+              <span className="text-xs text-zinc-500">
+                {resumeNote || "PDF, DOCX, ODT, TXT or MD — extracted text is added below."}
+              </span>
+            </div>
             <textarea
               ref={(el) => {
+                contextElRef.current = el;
                 if (el && !contextInitRef.current) {
                   contextInitRef.current = true;
                   const saved = localStorage.getItem("parakit:context") ?? "";

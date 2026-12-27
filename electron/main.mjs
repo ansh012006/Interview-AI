@@ -1,9 +1,20 @@
-import { app, BrowserWindow, desktopCapturer, ipcMain, session } from "electron";
+import {
+  app,
+  BrowserWindow,
+  Menu,
+  desktopCapturer,
+  globalShortcut,
+  ipcMain,
+  session,
+} from "electron";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { connectTranscriber } from "./live-transcribe.mjs";
 
 const ROOT = join(import.meta.dirname, "..");
+const IS_WIN = process.platform === "win32";
+const IS_MAC = process.platform === "darwin";
+const IS_LINUX = process.platform === "linux";
 const APP_URL = process.env.PARAKIT_URL || "http://localhost:3000";
 const TRANSCRIBE_MODEL = process.env.GEMINI_TRANSCRIBE_MODEL || "gemini-transcribe-live-1";
 
@@ -79,6 +90,13 @@ ipcMain.on("live:audio", (_event, chunk) => {
   } catch {}
 });
 
+function hardenWindow() {
+  if (!win || win.isDestroyed()) return;
+  // ponytail: content protection is implemented on Windows and macOS only; Linux gets always-on-top.
+  if (!IS_LINUX) win.setContentProtection(true);
+  win.setAlwaysOnTop(true, "screen-saver");
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1100,
@@ -88,6 +106,7 @@ function createWindow() {
     backgroundColor: "#09090b",
     show: false,
     alwaysOnTop: true,
+    skipTaskbar: true,
     title: "Parakit Copilot",
     webPreferences: {
       preload: join(import.meta.dirname, "preload.cjs"),
@@ -97,10 +116,11 @@ function createWindow() {
   });
 
   win.once("ready-to-show", () => {
-    win.setContentProtection(true);
-    win.setAlwaysOnTop(true);
+    hardenWindow();
     win.show();
   });
+
+  win.on("show", hardenWindow);
 
   win.on("closed", () => {
     win = null;
@@ -142,29 +162,49 @@ if (!gotLock) {
   });
 
   app.whenReady().then(() => {
-    session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
-      try {
-        const sources = await desktopCapturer.getSources({
-          types: ["screen"],
-          thumbnailSize: { width: 0, height: 0 },
-        });
-        if (!sources.length) {
+    if (IS_MAC) {
+      // Without an Edit menu, Cmd+C/V/X/A do not work in text fields on macOS.
+      Menu.setApplicationMenu(
+        Menu.buildFromTemplate([{ role: "appMenu" }, { role: "editMenu" }, { role: "windowMenu" }]),
+      );
+    }
+
+    // Electron's system-audio loopback capture only exists on Windows; macOS/Linux use the mic.
+    if (IS_WIN) {
+      session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+        try {
+          const sources = await desktopCapturer.getSources({
+            types: ["screen"],
+            thumbnailSize: { width: 0, height: 0 },
+          });
+          if (!sources.length) {
+            callback(null);
+            return;
+          }
+          callback({ video: sources[0], audio: "loopback" });
+        } catch {
           callback(null);
-          return;
         }
-        callback({ video: sources[0], audio: "loopback" });
-      } catch {
-        callback(null);
-      }
-    });
+      });
+    }
 
     session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
       callback(permission === "media" || permission === "display-capture");
     });
 
     createWindow();
+    globalShortcut.register("CommandOrControl+Shift+H", () => {
+      if (!win || win.isDestroyed()) return;
+      if (win.isVisible()) {
+        win.hide();
+      } else {
+        win.show();
+        win.focus();
+      }
+    });
   });
 
+  app.on("will-quit", () => globalShortcut.unregisterAll());
   app.on("window-all-closed", () => app.quit());
   app.on("before-quit", () => {
     void stopLive();
